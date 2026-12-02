@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"math/big"
 	"net/url"
 	"strconv"
 	"strings"
@@ -13,10 +14,11 @@ const (
 	PaymentRequiredHeader  = "PAYMENT-REQUIRED"
 	PaymentSignatureHeader = "PAYMENT-SIGNATURE"
 	PaymentResponseHeader  = "PAYMENT-RESPONSE"
+	QuoteIDHeader          = "X-AgentPay-Quote-Id"
 
-	canonicalScheme             = "exact"
+	canonicalScheme              = "exact"
 	canonicalAssetTransferMethod = "permit2"
-	canonicalPaymentFlow        = "upfront"
+	canonicalPaymentFlow         = "upfront"
 )
 
 // paymentRequired is the subset of x402 v2 PaymentRequired the Kernel payer
@@ -116,6 +118,31 @@ func assertCanonicalProfile(pr paymentRequired) (paymentAccept, error) {
 		return paymentAccept{}, wrapError(CodePaymentProfileUnsupported, ErrPaymentProfileUnsupported, "serviceId and configVersion are required")
 	}
 	return a, nil
+}
+
+// extractQuoteBinding extracts X402-01 dynamic quote binding fields when present.
+// Partial or malformed quote fields are rejected instead of falling back to fixed-price.
+func extractQuoteBinding(a paymentAccept) (quoteID, permit2Nonce string, quoted bool, err error) {
+	if a.Extra == nil {
+		return "", "", false, nil
+	}
+	rawQuoteID, hasQuoteID := a.Extra["quoteId"]
+	rawNonce, hasNonce := a.Extra["permit2Nonce"]
+	if !hasQuoteID && !hasNonce {
+		return "", "", false, nil
+	}
+	qID, ok1 := rawQuoteID.(string)
+	nonce, ok2 := rawNonce.(string)
+	qID = strings.TrimSpace(qID)
+	nonce = strings.TrimSpace(nonce)
+	if !ok1 || !ok2 || qID == "" || nonce == "" {
+		return "", "", false, wrapError(CodePaymentProfileUnsupported, ErrPaymentProfileUnsupported, "dynamic quote challenge must include non-empty string quoteId and permit2Nonce")
+	}
+	n, ok := new(big.Int).SetString(nonce, 10)
+	if !ok || n.Sign() < 0 || n.BitLen() > 256 || n.String() != nonce {
+		return "", "", false, wrapError(CodePaymentProfileUnsupported, ErrPaymentProfileUnsupported, "dynamic quote permit2Nonce must be a valid uint256 decimal integer")
+	}
+	return qID, nonce, true, nil
 }
 
 // resourceURLMatchesRequest rejects PaymentRequired documents that name a

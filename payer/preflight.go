@@ -26,11 +26,18 @@ type preflightRequest struct {
 	RequestBindingHash string          `json:"request_binding_hash"`
 }
 
+type preflightCheck struct {
+	Name   string `json:"name"`
+	Status string `json:"status"`
+	Reason string `json:"reason"`
+}
+
 type preflightResult struct {
-	Ready                 bool
-	Token                 string
-	RecoveryActions       []string
-	WalletReadinessHint   json.RawMessage
+	Ready               bool
+	Token               string
+	Checks              []preflightCheck
+	RecoveryActions     []string
+	WalletReadinessHint json.RawMessage
 }
 
 func (c *preflightClient) check(ctx context.Context, in preflightRequest) (preflightResult, error) {
@@ -55,8 +62,9 @@ func (c *preflightClient) check(ctx context.Context, in preflightRequest) (prefl
 	}
 	var envelope struct {
 		Data struct {
-			Ready               bool            `json:"ready"`
-			PaymentContextToken string          `json:"payment_context_token"`
+			Ready               bool             `json:"ready"`
+			PaymentContextToken string           `json:"payment_context_token"`
+			Checks              []preflightCheck `json:"checks"`
 			RecoveryActions     []struct {
 				Type string `json:"type"`
 			} `json:"recovery_actions"`
@@ -75,6 +83,9 @@ func (c *preflightClient) check(ctx context.Context, in preflightRequest) (prefl
 		if msg == "" {
 			msg = fmt.Sprintf("AgentPay preflight HTTP %d", res.StatusCode)
 		}
+		if strings.EqualFold(strings.TrimSpace(envelope.Error.Code), CodeQuoteExpired) {
+			return preflightResult{}, wrapError(CodeQuoteExpired, ErrQuoteExpired, "%s", msg)
+		}
 		if res.StatusCode >= 400 && res.StatusCode < 500 {
 			return preflightResult{}, wrapError(CodePreflightBlocked, ErrPreflightBlocked, "%s", msg)
 		}
@@ -89,9 +100,19 @@ func (c *preflightClient) check(ctx context.Context, in preflightRequest) (prefl
 	return preflightResult{
 		Ready:               envelope.Data.Ready,
 		Token:               strings.TrimSpace(envelope.Data.PaymentContextToken),
+		Checks:              envelope.Data.Checks,
 		RecoveryActions:     actions,
 		WalletReadinessHint: envelope.Data.WalletReadinessHint,
 	}, nil
+}
+
+func (r preflightResult) isQuoteExpired() bool {
+	for _, c := range r.Checks {
+		if strings.EqualFold(strings.TrimSpace(c.Reason), CodeQuoteExpired) {
+			return true
+		}
+	}
+	return false
 }
 
 func (r preflightResult) needsPermit2Approval() bool {
