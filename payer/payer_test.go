@@ -22,7 +22,7 @@ func TestFetchWithPaymentHappyPath(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"wallet_id": "wal_1", "external_agent_id": "agent_1",
 				"account_address": "0x1111111111111111111111111111111111111111",
-				"status": "ACTIVE", "deployment_status": "DEPLOYED",
+				"status":          "ACTIVE", "deployment_status": "DEPLOYED",
 			})
 		case strings.HasSuffix(r.URL.Path, "/payment-approvals"):
 			if r.Header.Get("Idempotency-Key") == "" || r.Header.Get("X-API-Key") != "wallet-key" {
@@ -844,6 +844,416 @@ func TestFetchWithPaymentOnSignedErrorAbortsPaidRequest(t *testing.T) {
 	if paidHits.Load() != 0 {
 		t.Fatalf("paid request must not be sent, hits=%d", paidHits.Load())
 	}
+}
+
+func TestFetchWithPaymentQuotedNonceAndSameSignatureRetry(t *testing.T) {
+	const (
+		quoteID      = "quote_kernel_e2e_1"
+		derivedNonce = "98765432101234567890"
+	)
+	var (
+		preflightHits atomic.Int32
+		authHits      atomic.Int32
+		paidHits      atomic.Int32
+		seenQuoteIDs  []string
+		seenSigs      []string
+	)
+
+	wallet := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/v1/wallets/wal_1"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"wallet_id": "wal_1", "external_agent_id": "agent_1",
+				"account_address": "0x1111111111111111111111111111111111111111",
+			})
+		case strings.HasSuffix(r.URL.Path, "/payment-approvals"):
+			_ = json.NewEncoder(w).Encode(map[string]any{"approval_token": "approval.jwt", "approval_id": "approval_q1"})
+		case strings.HasSuffix(r.URL.Path, "/payment-authorizations"):
+			authHits.Add(1)
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"authorization_id": "auth_quote_1",
+				"status":           "SIGNED",
+				"payment_payload": map[string]any{
+					"x402Version": 2,
+					"payload": map[string]any{
+						"permit2Authorization": map[string]any{
+							"nonce": derivedNonce,
+						},
+					},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer wallet.Close()
+
+	agentPay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		preflightHits.Add(1)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{"ready": true, "payment_context_token": "context.quote.jwt"},
+		})
+	}))
+	defer agentPay.Close()
+
+	var providerURL string
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sig := r.Header.Get(PaymentSignatureHeader)
+		if sig == "" {
+			fixture := paymentRequiredFixture(providerURL + "/demo/paid-quote")
+			accepts := fixture["accepts"].([]map[string]any)
+			extra := accepts[0]["extra"].(map[string]any)
+			extra["quoteId"] = quoteID
+			extra["permit2Nonce"] = derivedNonce
+			raw, _ := json.Marshal(fixture)
+			w.Header().Set(PaymentRequiredHeader, base64.StdEncoding.EncodeToString(raw))
+			w.WriteHeader(http.StatusPaymentRequired)
+			return
+		}
+		hit := paidHits.Add(1)
+		seenQuoteIDs = append(seenQuoteIDs, r.Header.Get(QuoteIDHeader))
+		seenSigs = append(seenSigs, sig)
+		if hit == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":"temporary"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer provider.Close()
+	providerURL = provider.URL
+
+	client, err := New(Config{
+		WalletBaseURL: wallet.URL, AgentPayBaseURL: agentPay.URL,
+		APIKey: "wallet-key", WalletID: "wal_1", HTTPClient: &http.Client{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	req, _ := http.NewRequest(http.MethodPost, provider.URL+"/demo/paid-quote", strings.NewReader(`{"prompt":"hello"}`))
+	res, attempt, err := client.FetchWithPayment(context.Background(), req)
+	if err != nil {
+		t.Fatalf("FetchWithPayment quoted failed: %v", err)
+	}
+	_ = res.Body.Close()
+	if res.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("first paid status=%d, want 503", res.StatusCode)
+	}
+	if attempt == nil || attempt.QuoteID != quoteID {
+		t.Fatalf("attempt=%+v, want QuoteID=%q", attempt, quoteID)
+	}
+
+	// Verify signed payment payload carries the quote-derived Permit2 nonce.
+	decoded, err := base64.StdEncoding.DecodeString(attempt.SignatureHeader)
+	if err != nil {
+		t.Fatalf("decode PAYMENT-SIGNATURE: %v", err)
+	}
+	var payload struct {
+		Payload struct {
+			Permit2Authorization struct {
+				Nonce string `json:"nonce"`
+			} `json:"permit2Authorization"`
+		} `json:"payload"`
+	}
+	if err := json.Unmarshal(decoded, &payload); err != nil {
+		t.Fatalf("unmarshal PAYMENT-SIGNATURE: %v", err)
+	}
+	if payload.Payload.Permit2Authorization.Nonce != derivedNonce {
+		t.Fatalf("signed nonce=%q, want %q", payload.Payload.Permit2Authorization.Nonce, derivedNonce)
+	}
+
+	// Retry replays exact same signature and X-AgentPay-Quote-Id without re-running preflight or signing.
+	retryRes, err := client.Retry(context.Background(), attempt)
+	if err != nil {
+		t.Fatalf("Retry failed: %v", err)
+	}
+	_ = retryRes.Body.Close()
+	if retryRes.StatusCode != http.StatusOK {
+		t.Fatalf("retry status=%d, want 200", retryRes.StatusCode)
+	}
+	if preflightHits.Load() != 1 || authHits.Load() != 1 || paidHits.Load() != 2 {
+		t.Fatalf("unexpected call counts: preflight=%d auth=%d paid=%d", preflightHits.Load(), authHits.Load(), paidHits.Load())
+	}
+	if len(seenQuoteIDs) != 2 || seenQuoteIDs[0] != quoteID || seenQuoteIDs[1] != quoteID {
+		t.Fatalf("seenQuoteIDs=%v, want [%q %q]", seenQuoteIDs, quoteID, quoteID)
+	}
+	if len(seenSigs) != 2 || seenSigs[0] != seenSigs[1] {
+		t.Fatalf("Retry must replay identical PAYMENT-SIGNATURE")
+	}
+}
+
+func TestFetchWithPaymentExposesQuoteExpiredFromPreflight(t *testing.T) {
+	wallet := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/v1/wallets/wal_1"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"wallet_id": "wal_1", "external_agent_id": "agent_1",
+				"account_address": "0x1111111111111111111111111111111111111111",
+			})
+		case strings.HasSuffix(r.URL.Path, "/payment-readiness"):
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": "READY"})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer wallet.Close()
+
+	for _, tc := range []struct {
+		name           string
+		afterReadiness bool
+	}{
+		{name: "initial preflight", afterReadiness: false},
+		{name: "after readiness", afterReadiness: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var preflightCalls atomic.Int32
+			agentPay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				call := preflightCalls.Add(1)
+				if tc.afterReadiness && call == 1 {
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"data": map[string]any{
+							"ready":            false,
+							"recovery_actions": []map[string]any{{"type": "APPROVE_PERMIT2"}},
+						},
+					})
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"data": map[string]any{
+						"ready": false,
+						"checks": []map[string]any{
+							{"name": "network", "status": "PASS"},
+							{"name": "quote_context", "status": "FAIL", "reason": "QUOTE_EXPIRED"},
+						},
+					},
+				})
+			}))
+			defer agentPay.Close()
+
+			var providerURL string
+			provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				fixture := paymentRequiredFixture(providerURL + "/demo/paid-quote")
+				accepts := fixture["accepts"].([]map[string]any)
+				extra := accepts[0]["extra"].(map[string]any)
+				extra["quoteId"] = "quote_expired_1"
+				extra["permit2Nonce"] = "123456"
+				raw, _ := json.Marshal(fixture)
+				w.Header().Set(PaymentRequiredHeader, base64.StdEncoding.EncodeToString(raw))
+				w.WriteHeader(http.StatusPaymentRequired)
+			}))
+			defer provider.Close()
+			providerURL = provider.URL
+
+			client, err := New(Config{
+				WalletBaseURL: wallet.URL, AgentPayBaseURL: agentPay.URL,
+				APIKey: "wallet-key", WalletID: "wal_1", HTTPClient: &http.Client{},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			req, _ := http.NewRequest(http.MethodPost, provider.URL+"/demo/paid-quote", strings.NewReader(`{}`))
+			_, _, err = client.FetchWithPayment(context.Background(), req)
+			var pe *Error
+			if !errors.As(err, &pe) || pe.Code != CodeQuoteExpired || !errors.Is(err, ErrQuoteExpired) {
+				t.Fatalf("expected CodeQuoteExpired / ErrQuoteExpired, got %v", err)
+			}
+		})
+	}
+}
+
+func TestFetchWithPaymentAndRetryExposeProviderQuoteExpired(t *testing.T) {
+	const (
+		quoteID      = "quote_post_sign_expired_1"
+		derivedNonce = "112233445566778899"
+	)
+
+	wallet := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/v1/wallets/wal_1"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"wallet_id": "wal_1", "external_agent_id": "agent_1",
+				"account_address": "0x1111111111111111111111111111111111111111",
+			})
+		case strings.HasSuffix(r.URL.Path, "/payment-approvals"):
+			_ = json.NewEncoder(w).Encode(map[string]any{"approval_token": "approval.jwt", "approval_id": "approval_exp"})
+		case strings.HasSuffix(r.URL.Path, "/payment-authorizations"):
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"authorization_id": "auth_exp_1",
+				"status":           "SIGNED",
+				"payment_payload": map[string]any{
+					"x402Version": 2,
+					"payload": map[string]any{
+						"permit2Authorization": map[string]any{"nonce": derivedNonce},
+					},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer wallet.Close()
+
+	agentPay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{"ready": true, "payment_context_token": "context.quote.jwt"},
+		})
+	}))
+	defer agentPay.Close()
+
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{
+			name:   "json error.code QUOTE_EXPIRED",
+			status: http.StatusUnprocessableEntity,
+			body:   `{"error":{"code":"QUOTE_EXPIRED","message":"quote expired before prepare"}}`,
+		},
+		{
+			name:   "http 410 gone",
+			status: http.StatusGone,
+			body:   `{"error":"gone"}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var providerURL string
+			provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get(PaymentSignatureHeader) == "" {
+					fixture := paymentRequiredFixture(providerURL + "/demo/paid-quote")
+					accepts := fixture["accepts"].([]map[string]any)
+					extra := accepts[0]["extra"].(map[string]any)
+					extra["quoteId"] = quoteID
+					extra["permit2Nonce"] = derivedNonce
+					raw, _ := json.Marshal(fixture)
+					w.Header().Set(PaymentRequiredHeader, base64.StdEncoding.EncodeToString(raw))
+					w.WriteHeader(http.StatusPaymentRequired)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer provider.Close()
+			providerURL = provider.URL
+
+			client, err := New(Config{
+				WalletBaseURL: wallet.URL, AgentPayBaseURL: agentPay.URL,
+				APIKey: "wallet-key", WalletID: "wal_1", HTTPClient: &http.Client{},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			req, _ := http.NewRequest(http.MethodPost, provider.URL+"/demo/paid-quote", strings.NewReader(`{"prompt":"hello"}`))
+			res, attempt, err := client.FetchWithPayment(context.Background(), req)
+			var pe *Error
+			if !errors.As(err, &pe) || pe.Code != CodeQuoteExpired || !errors.Is(err, ErrQuoteExpired) {
+				t.Fatalf("FetchWithPayment expected CodeQuoteExpired / ErrQuoteExpired, got %v", err)
+			}
+			if attempt == nil || attempt.SignatureHeader == "" || attempt.QuoteID != quoteID {
+				t.Fatalf("FetchWithPayment must preserve attempt and signature: %+v", attempt)
+			}
+			if res == nil || res.StatusCode != tc.status {
+				t.Fatalf("FetchWithPayment expected response status %d, got %+v", tc.status, res)
+			}
+			rawBody, readErr := io.ReadAll(res.Body)
+			_ = res.Body.Close()
+			if readErr != nil || string(rawBody) != tc.body {
+				t.Fatalf("response body must remain readable: body=%q err=%v", string(rawBody), readErr)
+			}
+
+			// Retry on the same attempt also exposes ErrQuoteExpired while keeping the stored signature.
+			origSig := attempt.SignatureHeader
+			retryRes, retryErr := client.Retry(context.Background(), attempt)
+			var rpe *Error
+			if !errors.As(retryErr, &rpe) || rpe.Code != CodeQuoteExpired || !errors.Is(retryErr, ErrQuoteExpired) {
+				t.Fatalf("Retry expected CodeQuoteExpired / ErrQuoteExpired, got %v", retryErr)
+			}
+			if attempt.SignatureHeader != origSig {
+				t.Fatalf("Retry must not mutate stored signature")
+			}
+			if retryRes == nil || retryRes.StatusCode != tc.status {
+				t.Fatalf("Retry expected response status %d, got %+v", tc.status, retryRes)
+			}
+			_ = retryRes.Body.Close()
+		})
+	}
+}
+
+func TestFixedPriceHTTP410NotTreatedAsQuoteExpired(t *testing.T) {
+	wallet := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/v1/wallets/wal_1"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"wallet_id": "wal_1", "external_agent_id": "agent_1",
+				"account_address": "0x1111111111111111111111111111111111111111",
+			})
+		case strings.HasSuffix(r.URL.Path, "/payment-approvals"):
+			_ = json.NewEncoder(w).Encode(map[string]any{"approval_token": "approval.jwt", "approval_id": "approval_fixed_410"})
+		case strings.HasSuffix(r.URL.Path, "/payment-authorizations"):
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"authorization_id": "auth_fixed_410",
+				"status":           "SIGNED",
+				"payment_payload":  map[string]any{"x402Version": 2},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer wallet.Close()
+
+	agentPay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{"ready": true, "payment_context_token": "context.fixed.jwt"},
+		})
+	}))
+	defer agentPay.Close()
+
+	var providerURL string
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get(PaymentSignatureHeader) == "" {
+			raw, _ := json.Marshal(paymentRequiredFixture(providerURL + "/demo/paid-fixed"))
+			w.Header().Set(PaymentRequiredHeader, base64.StdEncoding.EncodeToString(raw))
+			w.WriteHeader(http.StatusPaymentRequired)
+			return
+		}
+		w.WriteHeader(http.StatusGone)
+		_, _ = w.Write([]byte(`{"error":"resource gone"}`))
+	}))
+	defer provider.Close()
+	providerURL = provider.URL
+
+	client, err := New(Config{
+		WalletBaseURL: wallet.URL, AgentPayBaseURL: agentPay.URL,
+		APIKey: "wallet-key", WalletID: "wal_1", HTTPClient: &http.Client{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	req, _ := http.NewRequest(http.MethodPost, provider.URL+"/demo/paid-fixed", strings.NewReader(`{}`))
+	res, attempt, err := client.FetchWithPayment(context.Background(), req)
+	if err != nil {
+		t.Fatalf("fixed-price HTTP 410 must not return error, got %v", err)
+	}
+	if res == nil || res.StatusCode != http.StatusGone {
+		t.Fatalf("expected HTTP 410 response, got %+v", res)
+	}
+	_ = res.Body.Close()
+
+	retryRes, retryErr := client.Retry(context.Background(), attempt)
+	if retryErr != nil {
+		t.Fatalf("fixed-price Retry HTTP 410 must not return error, got %v", retryErr)
+	}
+	if retryRes == nil || retryRes.StatusCode != http.StatusGone {
+		t.Fatalf("expected HTTP 410 retry response, got %+v", retryRes)
+	}
+	_ = retryRes.Body.Close()
 }
 
 func paymentRequiredFixture(resourceURL string) map[string]any {

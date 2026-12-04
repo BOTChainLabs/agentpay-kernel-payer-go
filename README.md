@@ -7,7 +7,7 @@ The SDK handles `402 Payment Required` → AgentPay Preflight → Wallet `paymen
 ## Install
 
 ```bash
-go get github.com/BOTChainLabs/agentpay-kernel-payer-go@v0.1.2
+go get github.com/BOTChainLabs/agentpay-kernel-payer-go@v0.1.3
 ```
 
 During local development next to `wallet-service`, you may `replace` to a local checkout. Published consumers must depend on a git tag, not `replace`.

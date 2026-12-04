@@ -14,6 +14,7 @@ const (
 	CodePaymentConstraintMismatch = "PAYMENT_CONSTRAINT_MISMATCH"
 	CodePreflightBlocked          = "PREFLIGHT_BLOCKED"
 	CodePreflightUnavailable      = "PREFLIGHT_UNAVAILABLE"
+	CodeQuoteExpired              = "QUOTE_EXPIRED"
 	CodeWalletUnavailable         = "WALLET_UNAVAILABLE"
 	CodeApprovalFailed            = "APPROVAL_FAILED"
 	CodeAuthorizationFailed       = "AUTHORIZATION_FAILED"
@@ -33,6 +34,7 @@ var (
 	ErrPaymentConstraintMismatch = errors.New("PAYMENT-REQUIRED does not match caller payment constraints")
 	ErrPreflightBlocked          = errors.New("AgentPay preflight did not approve payment")
 	ErrPreflightUnavailable      = errors.New("AgentPay preflight is unavailable")
+	ErrQuoteExpired              = errors.New("payment quote has expired; request a new quote")
 	ErrWalletUnavailable         = errors.New("wallet service is unavailable")
 	ErrApprovalFailed            = errors.New("payment approval failed")
 	ErrAuthorizationFailed       = errors.New("payment authorization failed")

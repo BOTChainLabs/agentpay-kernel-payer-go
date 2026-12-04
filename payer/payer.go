@@ -103,7 +103,7 @@ func (c *Client) FetchWithPayment(ctx context.Context, req *http.Request, opts .
 	if err != nil {
 		return nil, nil, err
 	}
-	res, err := c.doSnapshot(ctx, snap, "")
+	res, err := c.doSnapshot(ctx, snap, "", "")
 	if err != nil {
 		return nil, nil, err
 	}
@@ -117,6 +117,10 @@ func (c *Client) FetchWithPayment(ctx context.Context, req *http.Request, opts .
 		return nil, nil, err
 	}
 	accept, err := assertCanonicalProfile(pr)
+	if err != nil {
+		return nil, nil, err
+	}
+	quoteID, _, _, err := extractQuoteBinding(accept)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -175,6 +179,7 @@ func (c *Client) FetchWithPayment(ctx context.Context, req *http.Request, opts .
 		Header:          snap.Header.Clone(),
 		IdempotencyKey:  intentID,
 		AuthorizationID: auth.AuthorizationID,
+		QuoteID:         quoteID,
 		PaymentPayload:  append(json.RawMessage(nil), auth.PaymentPayload...),
 		SignatureHeader: signature,
 	}
@@ -183,9 +188,12 @@ func (c *Client) FetchWithPayment(ctx context.Context, req *http.Request, opts .
 			return nil, attempt, wrapError(CodeOnSignedFailed, ErrOnSignedFailed, "on-signed hook failed: %v", err)
 		}
 	}
-	paid, err := c.doSnapshot(ctx, snap, signature)
+	paid, err := c.doSnapshot(ctx, snap, signature, quoteID)
 	if err != nil {
 		return nil, attempt, wrapError(CodePaymentUnknown, ErrPaymentUnknown, "paid request transport failed: %v", err)
+	}
+	if expErr := checkProviderQuoteExpired(paid, quoteID); expErr != nil {
+		return paid, attempt, expErr
 	}
 	return paid, attempt, nil
 }
@@ -203,9 +211,9 @@ func applyFetchOptions(opts ...FetchOption) fetchOptions {
 // Wallet Idempotency-Key max is 128. Approval keys are "payment-approval:{id}",
 // so an explicit intent id must fit without silent truncation (collision risk).
 const (
-	maxIdempotencyKeyLen           = 128
-	paymentApprovalKeyPrefix       = "payment-approval:"
-	maxExplicitPaymentIntentIDLen  = maxIdempotencyKeyLen - len(paymentApprovalKeyPrefix) // 111
+	maxIdempotencyKeyLen          = 128
+	paymentApprovalKeyPrefix      = "payment-approval:"
+	maxExplicitPaymentIntentIDLen = maxIdempotencyKeyLen - len(paymentApprovalKeyPrefix) // 111
 )
 
 func resolvePaymentIntentID(explicit string) (string, error) {
@@ -240,11 +248,63 @@ func (c *Client) Retry(ctx context.Context, attempt *PaymentAttempt) (*http.Resp
 		Body:   attempt.Body,
 		Header: applyEffectiveHeaders(attempt.Header, attempt.Body),
 	}
-	res, err := c.doSnapshot(ctx, snap, attempt.SignatureHeader)
+	res, err := c.doSnapshot(ctx, snap, attempt.SignatureHeader, attempt.QuoteID)
 	if err != nil {
 		return nil, wrapError(CodePaymentUnknown, ErrPaymentUnknown, "retry transport failed: %v", err)
 	}
+	if expErr := checkProviderQuoteExpired(res, attempt.QuoteID); expErr != nil {
+		return res, expErr
+	}
 	return res, nil
+}
+
+const maxQuoteExpiredInspectBytes = 64 << 10
+
+// checkProviderQuoteExpired detects unbuilt-order quote expiry returned by the
+// Provider after signing (HTTP 410, or 4xx/5xx without PAYMENT-RESPONSE whose
+// JSON body names QUOTE_EXPIRED). Only applies to dynamic-quote payments
+// (non-empty quoteID) so fixed-price HTTP 410 responses remain untouched.
+func checkProviderQuoteExpired(res *http.Response, quoteID string) error {
+	if res == nil || strings.TrimSpace(quoteID) == "" {
+		return nil
+	}
+	if res.StatusCode == http.StatusGone {
+		return wrapError(CodeQuoteExpired, ErrQuoteExpired, "provider reported HTTP 410 (QUOTE_EXPIRED)")
+	}
+	if res.StatusCode < 400 || strings.TrimSpace(res.Header.Get("PAYMENT-RESPONSE")) != "" || res.Body == nil {
+		return nil
+	}
+	raw, err := io.ReadAll(io.LimitReader(res.Body, maxQuoteExpiredInspectBytes))
+	origBody := res.Body
+	res.Body = struct {
+		io.Reader
+		io.Closer
+	}{Reader: io.MultiReader(bytes.NewReader(raw), origBody), Closer: origBody}
+	if err != nil || len(raw) == 0 {
+		return nil
+	}
+	if responseBodyIndicatesQuoteExpired(raw) {
+		return wrapError(CodeQuoteExpired, ErrQuoteExpired, "provider reported QUOTE_EXPIRED (HTTP %d)", res.StatusCode)
+	}
+	return nil
+}
+
+func responseBodyIndicatesQuoteExpired(raw []byte) bool {
+	var body map[string]any
+	if err := json.Unmarshal(raw, &body); err != nil || body == nil {
+		return false
+	}
+	if errObj, ok := body["error"].(map[string]any); ok {
+		if code, ok := errObj["code"].(string); ok && strings.EqualFold(strings.TrimSpace(code), CodeQuoteExpired) {
+			return true
+		}
+	}
+	for _, key := range []string{"code", "reason", "detail"} {
+		if code, ok := body[key].(string); ok && strings.EqualFold(strings.TrimSpace(code), CodeQuoteExpired) {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *Client) obtainPaymentContext(ctx context.Context, required json.RawMessage, accept paymentAccept, serviceID string, configVersion int, binding, kernelAddress, externalAgentID string) (string, error) {
@@ -271,6 +331,9 @@ func (c *Client) obtainPaymentContext(ctx context.Context, required json.RawMess
 		// Token present without ready is unexpected today; prefer the token and
 		// let payment-authorizations(auto_setup) finish Permit2 setup.
 		return result.Token, nil
+	}
+	if result.isQuoteExpired() {
+		return "", wrapError(CodeQuoteExpired, ErrQuoteExpired, "AgentPay preflight reported QUOTE_EXPIRED")
 	}
 	if !result.needsPermit2Approval() {
 		return "", wrapError(CodePreflightBlocked, ErrPreflightBlocked, "AgentPay preflight did not return a payment_context_token")
@@ -304,6 +367,9 @@ func (c *Client) obtainPaymentContext(ctx context.Context, required json.RawMess
 		return "", err
 	}
 	if result.Token == "" {
+		if result.isQuoteExpired() {
+			return "", wrapError(CodeQuoteExpired, ErrQuoteExpired, "AgentPay preflight reported QUOTE_EXPIRED after readiness")
+		}
 		return "", wrapError(CodePreflightBlocked, ErrPreflightBlocked, "AgentPay preflight still missing payment_context_token after readiness")
 	}
 	return result.Token, nil
@@ -406,7 +472,7 @@ func readAllBody(req *http.Request) ([]byte, error) {
 	return raw, nil
 }
 
-func (c *Client) doSnapshot(ctx context.Context, snap requestSnapshot, signature string) (*http.Response, error) {
+func (c *Client) doSnapshot(ctx context.Context, snap requestSnapshot, signature, quoteID string) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, snap.Method, snap.URL, bytes.NewReader(snap.Body))
 	if err != nil {
 		return nil, wrapError(CodeConfigInvalid, ErrConfigInvalid, "build request: %v", err)
@@ -414,6 +480,9 @@ func (c *Client) doSnapshot(ctx context.Context, snap requestSnapshot, signature
 	req.Header = applyEffectiveHeaders(snap.Header, snap.Body)
 	if signature != "" {
 		req.Header.Set(PaymentSignatureHeader, signature)
+	}
+	if quoteID != "" {
+		req.Header.Set(QuoteIDHeader, quoteID)
 	}
 	client := *c.http
 	client.CheckRedirect = func(*http.Request, []*http.Request) error {

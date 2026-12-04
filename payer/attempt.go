@@ -15,6 +15,7 @@ type PaymentAttempt struct {
 	Header          http.Header
 	IdempotencyKey  string
 	AuthorizationID string
+	QuoteID         string
 	PaymentPayload  json.RawMessage
 	SignatureHeader string
 }
