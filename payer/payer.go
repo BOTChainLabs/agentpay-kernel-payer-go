@@ -95,14 +95,11 @@ func (c *Client) FetchWithPayment(ctx context.Context, req *http.Request, opts .
 	if c == nil {
 		return nil, nil, wrapError(CodeConfigInvalid, ErrConfigInvalid, "nil client")
 	}
-	if req == nil {
-		return nil, nil, wrapError(CodeConfigInvalid, ErrConfigInvalid, "request is required")
-	}
-	fo := applyFetchOptions(opts...)
 	snap, err := snapshotRequest(req)
 	if err != nil {
 		return nil, nil, err
 	}
+	snap.Header = applyEffectiveHeaders(snap.Header, snap.Body)
 	res, err := c.doSnapshot(ctx, snap, "", "")
 	if err != nil {
 		return nil, nil, err
@@ -112,7 +109,28 @@ func (c *Client) FetchWithPayment(ctx context.Context, req *http.Request, opts .
 	}
 	_ = res.Body.Close()
 
-	pr, requiredRaw, err := parsePaymentRequiredHeader(res.Header.Get(PaymentRequiredHeader))
+	return c.payWithChallenge(ctx, snap, res.Header.Get(PaymentRequiredHeader), applyFetchOptions(opts...))
+}
+
+// FetchWithPaymentRequired pays using a PAYMENT-REQUIRED header previously
+// obtained for req. Pass the original method, URL, body bytes, and headers as
+// sent when obtaining the challenge. The SDK sends the signed request directly
+// and accepts the same FetchOption values as FetchWithPayment.
+func (c *Client) FetchWithPaymentRequired(ctx context.Context, req *http.Request, paymentRequiredHeader string, opts ...FetchOption) (*http.Response, *PaymentAttempt, error) {
+	if c == nil {
+		return nil, nil, wrapError(CodeConfigInvalid, ErrConfigInvalid, "nil client")
+	}
+	snap, err := snapshotRequest(req)
+	if err != nil {
+		return nil, nil, err
+	}
+	snap.Header.Del(QuoteIDHeader)
+	snap.preserveHeaders = true
+	return c.payWithChallenge(ctx, snap, paymentRequiredHeader, applyFetchOptions(opts...))
+}
+
+func (c *Client) payWithChallenge(ctx context.Context, snap requestSnapshot, paymentRequiredHeader string, fo fetchOptions) (*http.Response, *PaymentAttempt, error) {
+	pr, requiredRaw, err := parsePaymentRequiredHeader(paymentRequiredHeader)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -134,6 +152,11 @@ func (c *Client) FetchWithPayment(ctx context.Context, req *http.Request, opts .
 		}
 	}
 
+	intentID, err := resolvePaymentIntentID(fo.paymentIntentID)
+	if err != nil {
+		return nil, nil, err
+	}
+
 	kernelAddress, externalAgentID, err := c.walletIdentity(ctx)
 	if err != nil {
 		return nil, nil, err
@@ -141,17 +164,19 @@ func (c *Client) FetchWithPayment(ctx context.Context, req *http.Request, opts .
 
 	serviceID := serviceIDFromExtra(accept.Extra)
 	configVersion := configVersionFromExtra(accept.Extra)
-	binding := requestBindingHash(serviceID, configVersion, snap.Method, snap.URL, snap.Body, snap.Header)
+	var headers map[string]string
+	if quoteID != "" {
+		headers = quoteBindingSemanticHeaders(snap.Header)
+	} else {
+		headers = bindingSemanticHeaders(snap.Header)
+	}
+	binding := requestBindingHash(serviceID, configVersion, snap.Method, snap.URL, snap.Body, headers)
 
 	contextToken, err := c.obtainPaymentContext(ctx, requiredRaw, accept, serviceID, configVersion, binding, kernelAddress, externalAgentID)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	intentID, err := resolvePaymentIntentID(fo.paymentIntentID)
-	if err != nil {
-		return nil, nil, err
-	}
 	consentEvidence := firstNonEmpty(
 		strings.TrimSpace(fo.consentEvidenceID),
 		strings.TrimSpace(c.cfg.ConsentEvidenceID),
@@ -182,6 +207,7 @@ func (c *Client) FetchWithPayment(ctx context.Context, req *http.Request, opts .
 		QuoteID:         quoteID,
 		PaymentPayload:  append(json.RawMessage(nil), auth.PaymentPayload...),
 		SignatureHeader: signature,
+		PreserveHeaders: snap.preserveHeaders,
 	}
 	if fo.onSigned != nil {
 		if err := fo.onSigned(ctx, attempt); err != nil {
@@ -246,7 +272,10 @@ func (c *Client) Retry(ctx context.Context, attempt *PaymentAttempt) (*http.Resp
 		Method: firstNonEmpty(attempt.Method, http.MethodPost),
 		URL:    attempt.URL,
 		Body:   attempt.Body,
-		Header: applyEffectiveHeaders(attempt.Header, attempt.Body),
+		Header: attempt.Header,
+	}
+	if !attempt.PreserveHeaders {
+		snap.Header = applyEffectiveHeaders(snap.Header, snap.Body)
 	}
 	res, err := c.doSnapshot(ctx, snap, attempt.SignatureHeader, attempt.QuoteID)
 	if err != nil {
@@ -421,13 +450,17 @@ func (c *Client) walletIdentity(ctx context.Context) (kernelAddress, externalAge
 }
 
 type requestSnapshot struct {
-	Method string
-	URL    string
-	Body   []byte
-	Header http.Header
+	Method          string
+	URL             string
+	Body            []byte
+	Header          http.Header
+	preserveHeaders bool
 }
 
 func snapshotRequest(req *http.Request) (requestSnapshot, error) {
+	if req == nil {
+		return requestSnapshot{}, wrapError(CodeConfigInvalid, ErrConfigInvalid, "request is required")
+	}
 	if req.URL == nil {
 		return requestSnapshot{}, wrapError(CodeConfigInvalid, ErrConfigInvalid, "request URL is required")
 	}
@@ -448,7 +481,7 @@ func snapshotRequest(req *http.Request) (requestSnapshot, error) {
 		Method: firstNonEmpty(req.Method, http.MethodGet),
 		URL:    u,
 		Body:   body,
-		Header: applyEffectiveHeaders(header, body),
+		Header: header,
 	}, nil
 }
 
@@ -477,7 +510,9 @@ func (c *Client) doSnapshot(ctx context.Context, snap requestSnapshot, signature
 	if err != nil {
 		return nil, wrapError(CodeConfigInvalid, ErrConfigInvalid, "build request: %v", err)
 	}
-	req.Header = applyEffectiveHeaders(snap.Header, snap.Body)
+	if snap.Header != nil {
+		req.Header = snap.Header.Clone()
+	}
 	if signature != "" {
 		req.Header.Set(PaymentSignatureHeader, signature)
 	}

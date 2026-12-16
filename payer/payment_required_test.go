@@ -145,7 +145,7 @@ func TestRequestBindingHashUsesEffectiveHeaders(t *testing.T) {
 		"Content-Type": []string{"application/json"},
 	}, []byte(`{}`))
 	const wantJSONPost = "0x5de446e95086e3a07b2a28a3e24521ebbc1edac66b3a7ee8857980e08192c3ef"
-	got := requestBindingHash("svc_demo_echo", 1, "POST", "https://agentpay.example/demo/paid-echo", []byte(`{}`), jsonHeaders)
+	got := requestBindingHash("svc_demo_echo", 1, "POST", "https://agentpay.example/demo/paid-echo", []byte(`{}`), bindingSemanticHeaders(jsonHeaders))
 	if got != wantJSONPost {
 		t.Fatalf("json post binding = %s want %s", got, wantJSONPost)
 	}
@@ -157,17 +157,17 @@ func TestRequestBindingHashUsesEffectiveHeaders(t *testing.T) {
 	if emptyGET.Get("Accept") != "application/json" {
 		t.Fatalf("Accept default = %q", emptyGET.Get("Accept"))
 	}
-	getHash := requestBindingHash("svc_demo_echo", 1, "GET", "https://agentpay.example/demo/paid-echo", nil, emptyGET)
+	getHash := requestBindingHash("svc_demo_echo", 1, "GET", "https://agentpay.example/demo/paid-echo", nil, bindingSemanticHeaders(emptyGET))
 	if getHash == wantJSONPost {
 		t.Fatal("GET without Content-Type must not share the JSON POST binding")
 	}
 
 	custom := applyEffectiveHeaders(http.Header{"Accept": []string{"application/vnd.example+json"}}, []byte(`{}`))
-	customHash := requestBindingHash("svc_demo_echo", 1, "POST", "https://agentpay.example/demo/paid-echo", []byte(`{}`), custom)
+	customHash := requestBindingHash("svc_demo_echo", 1, "POST", "https://agentpay.example/demo/paid-echo", []byte(`{}`), bindingSemanticHeaders(custom))
 	if customHash == wantJSONPost {
 		t.Fatal("custom Accept must change the binding hash")
 	}
-	again := requestBindingHash("svc_demo_echo", 1, "POST", "https://agentpay.example/demo/paid-echo", []byte(`{}`), custom)
+	again := requestBindingHash("svc_demo_echo", 1, "POST", "https://agentpay.example/demo/paid-echo", []byte(`{}`), bindingSemanticHeaders(custom))
 	if customHash != again {
 		t.Fatal("custom header binding must be deterministic")
 	}

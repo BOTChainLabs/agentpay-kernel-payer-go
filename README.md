@@ -7,7 +7,7 @@ The SDK handles `402 Payment Required` → AgentPay Preflight → Wallet `paymen
 ## Install
 
 ```bash
-go get github.com/BOTChainLabs/agentpay-kernel-payer-go@v0.1.3
+go get github.com/BOTChainLabs/agentpay-kernel-payer-go@v0.1.4
 ```
 
 During local development next to `wallet-service`, you may `replace` to a local checkout. Published consumers must depend on a git tag, not `replace`.
@@ -86,6 +86,13 @@ func main() {
 ```
 
 ### Durable callers
+
+Call `client.FetchWithPaymentRequired(ctx, req, paymentRequiredHeader, opts...)`
+when the application has already obtained a 402 and confirmed its terms.
+Pass the original request as sent to obtain that challenge, including the body
+bytes and headers. The SDK runs Preflight and Wallet authorization before its
+first request to the Provider, which carries the payment signature. Persist the
+returned attempt using `WithOnSigned` and pass it to `Retry` for replay.
 
 | Option | Purpose |
 | --- | --- |
