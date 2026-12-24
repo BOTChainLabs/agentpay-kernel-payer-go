@@ -137,6 +137,18 @@ func TestResourceURLMatchesRequest(t *testing.T) {
 	if resourceURLMatchesRequest("http://agentpay.example/demo/paid-echo?a=1&b=2", req) {
 		t.Fatal("different scheme must not match")
 	}
+	if !resourceURLMatchesRequest("https://agentpay.example/demo/paid-echo", "https://agentpay.example/demo/paid-echo?city=%E4%B8%8A%E6%B5%B7") {
+		t.Fatal("published resource URL must match a request that adds query parameters")
+	}
+	if !resourceURLMatchesRequest("https://agentpay.example/weather?units=metric", "https://agentpay.example/weather?units=metric&city=shanghai") {
+		t.Fatal("published query must still match when the request adds more query parameters")
+	}
+	if resourceURLMatchesRequest("https://agentpay.example/weather?units=metric", "https://agentpay.example/weather?units=imperial") {
+		t.Fatal("published query parameter must not be rewritten")
+	}
+	if resourceURLMatchesRequest("https://agentpay.example/weather?units=metric", "https://agentpay.example/weather?city=shanghai") {
+		t.Fatal("published query parameter must not be dropped")
+	}
 }
 
 func TestRequestBindingHashUsesEffectiveHeaders(t *testing.T) {

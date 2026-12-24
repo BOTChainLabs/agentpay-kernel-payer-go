@@ -4,6 +4,8 @@ All notable changes to this SDK are documented here.
 
 ## Unreleased
 
+- `FetchWithPayment` / `FetchWithPaymentRequired` match `PAYMENT-REQUIRED` `resource.url` by scheme/host/path and require every published query parameter to stay unchanged. A request may add other query parameters; the paid retry still sends the original request URL and hashes that query into `agentpay-request-v1`.
+
 ## v0.1.4 — 2026-12-16
 
 - Added `FetchWithPaymentRequired` to sign and submit payment with an existing 402 challenge.

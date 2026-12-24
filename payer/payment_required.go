@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/big"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -146,10 +147,11 @@ func extractQuoteBinding(a paymentAccept) (quoteID, permit2Nonce string, quoted 
 }
 
 // resourceURLMatchesRequest rejects PaymentRequired documents that name a
-// different payment target than the request about to be retried. AgentPay
-// service directory uses exact resource URL equality; the SDK also accepts the
-// same scheme/host/path/query after HTTP host and query canonicalization so
-// cosmetic differences cannot be confused with a different resource.
+// different payment target than the request about to be retried. The published
+// resource URL identifies the service by scheme, host and path. Query
+// parameters already present on the published URL must be preserved; the
+// request may add other parameters. Those extra parameters stay on the actual
+// request and in the request hash.
 func resourceURLMatchesRequest(resourceURL, requestURL string) bool {
 	resourceURL = strings.TrimSpace(resourceURL)
 	requestURL = strings.TrimSpace(requestURL)
@@ -173,7 +175,36 @@ func resourceURLMatchesRequest(resourceURL, requestURL string) bool {
 	if !sameHTTPHost(a, b) {
 		return false
 	}
-	return requestBindingTarget(resourceURL) == requestBindingTarget(requestURL)
+	if resourcePath(a) != resourcePath(b) {
+		return false
+	}
+	return publishedQueryPreserved(a, b)
+}
+
+func publishedQueryPreserved(published, request *url.URL) bool {
+	publishedQuery, err := url.ParseQuery(published.RawQuery)
+	if err != nil {
+		return false
+	}
+	requestQuery, err := url.ParseQuery(request.RawQuery)
+	if err != nil {
+		return false
+	}
+	for key, values := range publishedQuery {
+		got, ok := requestQuery[key]
+		if !ok || !slices.Equal(values, got) {
+			return false
+		}
+	}
+	return true
+}
+
+func resourcePath(u *url.URL) string {
+	path := u.EscapedPath()
+	if path == "" {
+		return "/"
+	}
+	return path
 }
 
 func sameHTTPHost(a, b *url.URL) bool {
