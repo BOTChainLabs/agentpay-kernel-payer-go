@@ -14,9 +14,9 @@ import (
 // requestBindingHash matches memex / Wallet attestation binding
 // (agentpay-request-v1). Semantic headers must be the effective headers that
 // doSnapshot will send, not hard-coded JSON defaults.
-func requestBindingHash(serviceID string, configVersion int, method, resourceURL string, body []byte, header http.Header) string {
+func requestBindingHash(serviceID string, configVersion int, method, resourceURL string, body []byte, headers map[string]string) string {
 	bodyDigest := sha256.Sum256(body)
-	headersJSON, _ := json.Marshal(bindingSemanticHeaders(header))
+	headersJSON, _ := json.Marshal(headers)
 	fields := []string{
 		"agentpay-request-v1",
 		serviceID,
@@ -34,8 +34,8 @@ func requestBindingHash(serviceID string, configVersion int, method, resourceURL
 	return "0x" + hex.EncodeToString(sum[:])
 }
 
-// bindingSemanticHeaders keeps Accept / Content-Type only when present after
-// effective-header defaults. Keys are lower-case; encoding/json sorts them.
+// bindingSemanticHeaders preserves the existing Wallet binding for fixed-price
+// payments.
 func bindingSemanticHeaders(header http.Header) map[string]string {
 	out := make(map[string]string, 2)
 	if v := strings.TrimSpace(header.Get("Accept")); v != "" {
@@ -43,6 +43,24 @@ func bindingSemanticHeaders(header http.Header) map[string]string {
 	}
 	if v := strings.TrimSpace(header.Get("Content-Type")); v != "" {
 		out["content-type"] = v
+	}
+	return out
+}
+
+// quoteBindingSemanticHeaders follows the Provider SDK's default allowlist and
+// joins repeated values in the order in which the Provider receives them.
+func quoteBindingSemanticHeaders(header http.Header) map[string]string {
+	out := make(map[string]string, 3)
+	for _, name := range []string{"Accept", "Content-Type", "Accept-Language"} {
+		values := header.Values(name)
+		if len(values) == 0 {
+			continue
+		}
+		normalized := make([]string, len(values))
+		for i, value := range values {
+			normalized[i] = strings.TrimSpace(value)
+		}
+		out[strings.ToLower(name)] = strings.Join(normalized, ",")
 	}
 	return out
 }
@@ -67,8 +85,8 @@ func requestBindingTarget(resourceURL string) string {
 	return path + "?" + encoded
 }
 
-// applyEffectiveHeaders mirrors doSnapshot defaults so binding and wire headers
-// stay identical. Accept defaults to application/json; Content-Type defaults to
+// applyEffectiveHeaders provides the defaults used when the SDK obtains the
+// initial 402. Accept defaults to application/json; Content-Type defaults to
 // application/json only when the body is non-empty.
 func applyEffectiveHeaders(header http.Header, body []byte) http.Header {
 	out := header.Clone()

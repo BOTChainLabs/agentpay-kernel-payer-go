@@ -119,6 +119,128 @@ func TestFetchWithPaymentHappyPath(t *testing.T) {
 	}
 }
 
+func TestFetchWithPaymentAllowsQueryWhenChallengeUsesPublishedURL(t *testing.T) {
+	wallet := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/v1/wallets/wal_1"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"wallet_id": "wal_1", "external_agent_id": "agent_1",
+				"account_address": "0x1111111111111111111111111111111111111111",
+				"status":          "ACTIVE", "deployment_status": "DEPLOYED",
+			})
+		case strings.HasSuffix(r.URL.Path, "/payment-approvals"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"approval_token": "approval.jwt", "approval_id": "approval_1",
+			})
+		case strings.HasSuffix(r.URL.Path, "/payment-authorizations"):
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"authorization_id": "auth_1",
+				"status":           "SIGNED",
+				"payment_payload":  map[string]any{"x402Version": 2, "payload": map[string]any{"ok": true}},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer wallet.Close()
+
+	agentPay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/payments:preflight" {
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{"ready": true, "payment_context_token": "context.jwt"},
+		})
+	}))
+	defer agentPay.Close()
+
+	providerHits := 0
+	var publishedURL, paidQuery string
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		providerHits++
+		if r.URL.Path != "/weather" {
+			t.Fatalf("path=%s", r.URL.Path)
+		}
+		if providerHits == 1 {
+			pr := paymentRequiredFixture(publishedURL)
+			raw, _ := json.Marshal(pr)
+			w.Header().Set(PaymentRequiredHeader, base64.StdEncoding.EncodeToString(raw))
+			w.WriteHeader(http.StatusPaymentRequired)
+			return
+		}
+		if r.Header.Get(PaymentSignatureHeader) == "" {
+			t.Fatal("missing PAYMENT-SIGNATURE on paid retry")
+		}
+		paidQuery = r.URL.RawQuery
+		w.Header().Set(PaymentResponseHeader, "response")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer provider.Close()
+	publishedURL = provider.URL + "/weather"
+
+	client, err := New(Config{
+		WalletBaseURL: wallet.URL, AgentPayBaseURL: agentPay.URL,
+		APIKey: "wallet-key", WalletID: "wal_1", HTTPClient: &http.Client{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.NewRequest(http.MethodGet, publishedURL+"?city=shanghai", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, attempt, err := client.FetchWithPayment(context.Background(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK || attempt == nil {
+		t.Fatalf("status=%d attempt=%+v", res.StatusCode, attempt)
+	}
+	if paidQuery != "city=shanghai" {
+		t.Fatalf("paid query=%q", paidQuery)
+	}
+	if attempt.URL != publishedURL+"?city=shanghai" {
+		t.Fatalf("attempt url=%s", attempt.URL)
+	}
+}
+
+func TestFetchWithPaymentRejectsRewrittenPublishedQuery(t *testing.T) {
+	wallet := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Fatalf("wallet must not be called when published query is rewritten: %s", r.URL.Path)
+	}))
+	defer wallet.Close()
+	agentPay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Fatalf("preflight must not be called when published query is rewritten")
+	}))
+	defer agentPay.Close()
+	var publishedURL string
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		pr := paymentRequiredFixture(publishedURL)
+		raw, _ := json.Marshal(pr)
+		w.Header().Set(PaymentRequiredHeader, base64.StdEncoding.EncodeToString(raw))
+		w.WriteHeader(http.StatusPaymentRequired)
+	}))
+	defer provider.Close()
+	publishedURL = provider.URL + "/weather?units=metric"
+
+	client, err := New(Config{
+		WalletBaseURL: wallet.URL, AgentPayBaseURL: agentPay.URL,
+		APIKey: "k", WalletID: "wal_1", HTTPClient: &http.Client{},
+		KernelAddress: "0x1111111111111111111111111111111111111111", ExternalAgentID: "agent_1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, _ := http.NewRequest(http.MethodGet, provider.URL+"/weather?units=imperial", nil)
+	_, attempt, err := client.FetchWithPayment(context.Background(), req)
+	if attempt != nil || !errors.Is(err, ErrPaymentResourceMismatch) {
+		t.Fatalf("err=%v attempt=%v", err, attempt)
+	}
+}
+
 func TestFetchWithPaymentRejectsResourceURLMismatch(t *testing.T) {
 	wallet := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		t.Fatalf("wallet must not be called on resource mismatch: %s", r.URL.Path)

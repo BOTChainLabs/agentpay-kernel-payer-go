@@ -4,6 +4,14 @@ All notable changes to this SDK are documented here.
 
 ## Unreleased
 
+- `FetchWithPayment` / `FetchWithPaymentRequired` match `PAYMENT-REQUIRED` `resource.url` by scheme/host/path and require every published query parameter to stay unchanged. A request may add other query parameters; the paid retry still sends the original request URL and hashes that query into `agentpay-request-v1`.
+
+## v0.1.4 — 2026-12-16
+
+- Added `FetchWithPaymentRequired` to sign and submit payment with an existing 402 challenge.
+- Dynamic quote binding now matches the Provider SDK's default semantic headers, including repeated values and `Accept-Language`.
+- Signed attempts created from an existing challenge preserve the original request headers on replay.
+
 ## v0.1.2 — 2026-10-30
 
 - `WithPaymentConstraints`: declarative Runtime Config terms validated on the single 402 (`PAYMENT_CONSTRAINT_MISMATCH`).

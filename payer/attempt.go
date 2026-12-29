@@ -18,6 +18,9 @@ type PaymentAttempt struct {
 	QuoteID         string
 	PaymentPayload  json.RawMessage
 	SignatureHeader string
+	// PreserveHeaders records that the caller supplied the original wire headers.
+	// Retry must keep any absent headers absent for this attempt.
+	PreserveHeaders bool `json:",omitempty"`
 }
 
 // ReadyInput is the optional payment-readiness request.
@@ -41,7 +44,7 @@ type Consent struct {
 	EvidenceID string `json:"evidence_id"`
 }
 
-// FetchOption configures a single FetchWithPayment call.
+// FetchOption configures one payment call.
 type FetchOption func(*fetchOptions)
 
 type fetchOptions struct {
@@ -53,9 +56,7 @@ type fetchOptions struct {
 
 // PaymentConstraints are declarative terms the caller already reviewed
 // (for example a stored Runtime Config). When set via WithPaymentConstraints,
-// FetchWithPayment validates them against the single 402 PAYMENT-REQUIRED
-// before Preflight. Prefer this over a second unpaid probe or a free-form
-// validator callback.
+// the SDK validates them against PAYMENT-REQUIRED before Preflight.
 type PaymentConstraints struct {
 	ServiceID     string
 	ConfigVersion int
@@ -85,8 +86,8 @@ func WithConsentEvidenceID(id string) FetchOption {
 	}
 }
 
-// WithPaymentConstraints asks FetchWithPayment to enforce reviewed payment
-// terms on the first (and only) 402 response.
+// WithPaymentConstraints asks the SDK to enforce reviewed payment terms on
+// the original 402 challenge.
 func WithPaymentConstraints(c PaymentConstraints) FetchOption {
 	return func(o *fetchOptions) {
 		cp := c
